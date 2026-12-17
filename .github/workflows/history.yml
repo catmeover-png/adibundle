@@ -1,0 +1,67 @@
+name: 2) Свопы и переводы
+
+on:
+  workflow_dispatch:            # кнопка «Run workflow» во вкладке Actions
+    inputs:
+      from_date:
+        description: "С даты, напр. 2026-12-01 (пусто — вся история)"
+        required: false
+        default: ""
+      to_date:
+        description: "По дату включительно, напр. 2026-12-31 (пусто — до сегодня)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 3 * * *"        # каждый день в 03:17 UTC. Выключить — удалить эти 2 строки
+
+concurrency:
+  group: history
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300        # до 5 часов (лимит GitHub — 6)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # Кэш уже разобранных транзакций: следующие запуски не качают их заново
+      - name: Достать кэш
+        uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: bundle-cache-${{ github.run_id }}
+          restore-keys: bundle-cache-
+
+      - name: Свопы и переводы
+        run: mkdir -p cache && python bundle.py history
+        env:
+          ALCHEMY_URL: ${{ secrets.ALCHEMY_URL }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          FROM_DATE: ${{ inputs.from_date || vars.FROM_DATE }}
+          TO_DATE: ${{ inputs.to_date || vars.TO_DATE }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+
+      - name: Сохранить кэш (даже если запуск упал — загруженное не пропадёт)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: cache
+          key: bundle-cache-${{ github.run_id }}
+
+      - name: Excel-файл (скачать внизу страницы запуска, раздел Artifacts)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-excel
+          path: output/*.xlsx
+          retention-days: 14
+          if-no-files-found: ignore
