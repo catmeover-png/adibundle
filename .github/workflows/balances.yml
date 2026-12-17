@@ -1,0 +1,41 @@
+name: 1) Балансы бандла
+
+on:
+  workflow_dispatch:            # кнопка «Run workflow» во вкладке Actions
+  schedule:
+    - cron: "7 */3 * * *"       # каждые 3 часа (UTC). Каждый час: "7 * * * *". Выключить — удалить эти 2 строки
+
+concurrency:
+  group: balances
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Балансы
+        run: python bundle.py balances
+        env:
+          ALCHEMY_URL: ${{ secrets.ALCHEMY_URL }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+
+      - name: Excel-файл (скачать внизу страницы запуска, раздел Artifacts)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: balances-excel
+          path: output/*.xlsx
+          retention-days: 14
+          if-no-files-found: ignore
