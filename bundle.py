@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import csv
+import glob
 import gzip
 import json
 import os
@@ -26,7 +27,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -38,6 +39,8 @@ GOOGLE_CREDENTIALS = os.environ.get("GOOGLE_CREDENTIALS", "").strip()
 FROM_DATE = os.environ.get("FROM_DATE", "").strip()
 TO_DATE = os.environ.get("TO_DATE", "").strip()
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "").strip() or "UTC")
+# Списки всех свопов и переводов (сотни тысяч строк) — только в Excel: в Google Таблице максимум 10 млн ячеек.
+# В Google Таблицу идут итоги и сводки.
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.environ.get("CACHE_DIR") or os.path.join(HERE, "cache")
 OUT_DIR = os.environ.get("OUT_DIR") or os.path.join(HERE, "output")
@@ -46,6 +49,8 @@ SH_WALLETS, SH_LABELS = "кошельки", "labels"
 SH_BALANCES, SH_BAL_HIST = "балансы", "история балансов"
 SH_SWAPS, SH_TRANSFERS, SH_SUMMARY = "свопы", "переводы", "по кошелькам"
 SH_POOLS, SH_CPARTIES = "пулы", "контрагенты"
+SH_DAILY, SH_TOTAL = "свопы по дням", "итог"
+EXCEL_ONLY = {SH_SWAPS, SH_TRANSFERS}
 
 # ─────────────────────────── токены и контракты (Ethereum) ───────────────────────────
 ADI = "0x8b1484d57abbe239bb280661377363b03c89caea"
@@ -379,30 +384,53 @@ def move_from(t: dict, w: str) -> dict | None:
 
 
 # ─────────────────────────── receipts (с кэшем) ───────────────────────────
-def compact_receipt(rc: dict) -> dict:
-    """Оставляем только нужные события — кэш маленький."""
+def compact_receipt(rc: dict, ours: set[str]) -> dict:
+    """Оставляем только нужные события: свопы, ордера CoW и переводы токенов с/на наши кошельки — кэш маленький."""
     logs = []
     for lg in rc.get("logs") or []:
         t = [x.lower() for x in lg.get("topics") or []]
-        if t and t[0] in KEEP_TOPICS:
-            logs.append({"a": lg["address"].lower(), "t": t, "d": lg.get("data") or "0x", "i": int(lg["logIndex"], 16)})
+        if not t or t[0] not in KEEP_TOPICS:
+            continue
+        if t[0] == T_TRANSFER and not (len(t) == 3 and (addr_t(t[1]) in ours or addr_t(t[2]) in ours)):
+            continue
+        if t[0] in (T_DEPOSIT, T_WITHDRAWAL) and not (len(t) == 2 and addr_t(t[1]) in ours):
+            continue
+        logs.append({"a": lg["address"].lower(), "t": t, "d": lg.get("data") or "0x", "i": int(lg["logIndex"], 16)})
     return {"from": (rc.get("from") or "").lower(), "to": (rc.get("to") or "").lower(),
             "status": rc.get("status"), "logs": logs}
 
 
-def fetch_receipts(hashes: list[str]) -> dict[str, dict]:
-    cache = load_json("receipts.json.gz", {})
+SHARD_EVERY = 20000
+
+
+def fetch_receipts(hashes: list[str], wallets: list[str]) -> dict[str, dict]:
+    """Детали транзакций. Кэш — файлы-куски receipts_*.json.gz: новые дописываются отдельным куском,
+    старые не переписываются (иначе на сотнях тысяч транзакций сохранение занимает часы)."""
+    files = sorted(glob.glob(os.path.join(CACHE_DIR, "receipts*.json.gz")))
+    cache: dict[str, dict] = {}
+    for p in files:
+        cache.update(load_json(os.path.basename(p), {}))
+    if len(files) > 60:                                      # слишком много кусков — склеиваем в один
+        save_json(f"receipts_{int(time.time() * 1000)}.json.gz", cache)
+        for p in files:
+            os.remove(p)
     need = [h for h in hashes if h not in cache]
     log(f"Транзакций: {len(hashes)}, уже в кэше: {len(hashes) - len(need)}, загружаем: {len(need)}")
-    step = 2000
+    ours, buf, step, t0 = set(wallets), {}, 2000, time.time()
     for s in range(0, len(need), step):
         part = need[s:s + step]
         res = rpc_batch([("eth_getTransactionReceipt", [h]) for h in part], strict=True)
         for h, rc in zip(part, res):
             if rc:                                           # null = ещё не в блоке — не кэшируем
-                cache[h] = compact_receipt(rc)
-        save_json("receipts.json.gz", cache)
-        log(f"  receipts: {min(s + step, len(need))}/{len(need)}")
+                cache[h] = buf[h] = compact_receipt(rc, ours)
+        done = min(s + step, len(need))
+        if len(buf) >= SHARD_EVERY or done == len(need):
+            save_json(f"receipts_{int(time.time() * 1000)}.json.gz", buf)
+            buf = {}
+        if done % 20000 < step or done == len(need):
+            el = time.time() - t0
+            eta = el / done * (len(need) - done)
+            log(f"  receipts: {done}/{len(need)} · прошло {el / 60:.0f} мин · осталось ~{eta / 60:.0f} мин")
     return cache
 
 
@@ -548,7 +576,7 @@ def load_tokens(addrs):
 
 # ─────────────────────────── 2) свопы и переводы ───────────────────────────
 def new_sum() -> dict:
-    keys = ("swaps adiBought usdcSpent ethSpent adiBoughtU adiSold usdcGot ethGot adiSoldU netAdi netUsdc netEth "
+    keys = ("txs swaps adiBought usdcSpent ethSpent adiBoughtU adiSold usdcGot ethGot adiSoldU netAdi netUsdc netEth "
             "volUsdc volAdi feeAdi feeUsdc feeEth inAdi outAdi inUsdc outUsdc inEth outEth "
             "inIntAdi outIntAdi inIntUsdc outIntUsdc inIntEth outIntEth").split()
     return {k: 0 for k in keys}
@@ -597,11 +625,13 @@ def build_history(wallets: list[str], names: dict, labels: dict, moves: dict, re
     S = {w: new_sum() for w in wallets}
     pool_agg: dict[str, dict] = {}
     cps: dict[str, dict] = {}
+    daily: dict[str, dict] = {}
 
     for it in items:
         if it["failed"]:
             continue
         w, s = it["w"], S[it["w"]]
+        s["txs"] += 1
         if it["is_swap"]:
             d = {t: num(v, dec(t)) for t, v in it["delta"].items()}
             adi, usdc, eth = d.get(ADI, 0), d.get(USDC, 0), d.get(ETH, 0)
@@ -653,29 +683,31 @@ def build_history(wallets: list[str], names: dict, labels: dict, moves: dict, re
                               rnd(fee.get(ADI, 0)), rnd(fee.get(USDC, 0)), rnd(fee.get(ETH, 0), 8), fee_other,
                               rc["to"], note, tx_link(it["hash"])])
 
-            s["swaps"] += 1
-            if adi > 0:
-                s["adiBought"] += adi
-                if usdc < 0:
-                    s["usdcSpent"] += -usdc
-                    s["adiBoughtU"] += adi
-                if eth < 0:
-                    s["ethSpent"] += -eth
-            elif adi < 0:
-                s["adiSold"] += -adi
-                if usdc > 0:
-                    s["usdcGot"] += usdc
-                    s["adiSoldU"] += -adi
-                if eth > 0:
-                    s["ethGot"] += eth
-            s["netAdi"] += adi
-            s["netUsdc"] += usdc
-            s["netEth"] += eth
-            s["volUsdc"] += abs(usdc)
-            s["volAdi"] += abs(adi)
-            s["feeAdi"] += fee.get(ADI, 0)
-            s["feeUsdc"] += fee.get(USDC, 0)
-            s["feeEth"] += fee.get(ETH, 0)
+            dd = daily.setdefault(ts_str(it["ts"])[:10], new_sum())
+            for x in (s, dd):
+                x["swaps"] += 1
+                if adi > 0:
+                    x["adiBought"] += adi
+                    if usdc < 0:
+                        x["usdcSpent"] += -usdc
+                        x["adiBoughtU"] += adi
+                    if eth < 0:
+                        x["ethSpent"] += -eth
+                elif adi < 0:
+                    x["adiSold"] += -adi
+                    if usdc > 0:
+                        x["usdcGot"] += usdc
+                        x["adiSoldU"] += -adi
+                    if eth > 0:
+                        x["ethGot"] += eth
+                x["netAdi"] += adi
+                x["netUsdc"] += usdc
+                x["netEth"] += eth
+                x["volUsdc"] += abs(usdc)
+                x["volAdi"] += abs(adi)
+                x["feeAdi"] += fee.get(ADI, 0)
+                x["feeUsdc"] += fee.get(USDC, 0)
+                x["feeEth"] += fee.get(ETH, 0)
         else:
             for m in it["moves"]:                  # переводы ADI / USDC / ETH / WETH
                 internal = m["cp"] in ours
@@ -705,7 +737,7 @@ def build_history(wallets: list[str], names: dict, labels: dict, moves: dict, re
                              "Внутри бандла", "Tx"], tr_rows)
 
     def sum_row(label, nm, s, b):
-        return [label, nm, s["swaps"], rnd(s["adiBought"], 2), rnd(s["usdcSpent"], 2), rnd(s["ethSpent"]),
+        return [label, nm, s["txs"], s["swaps"], rnd(s["adiBought"], 2), rnd(s["usdcSpent"], 2), rnd(s["ethSpent"]),
                 rnd(s["usdcSpent"] / s["adiBoughtU"], 8) if s["adiBoughtU"] else "", rnd(s["adiSold"], 2), rnd(s["usdcGot"], 2),
                 rnd(s["ethGot"]), rnd(s["usdcGot"] / s["adiSoldU"], 8) if s["adiSoldU"] else "", rnd(s["netAdi"], 2),
                 rnd(s["netUsdc"], 2), rnd(s["netEth"]), rnd(s["volUsdc"], 2), rnd(s["volAdi"], 2), rnd(s["feeAdi"]),
@@ -723,13 +755,26 @@ def build_history(wallets: list[str], names: dict, labels: dict, moves: dict, re
     sum_rows = [sum_row(f"ИТОГО бандл ({len(wallets)} кош.)", "", T, TB)]
     for w in sorted(wallets, key=lambda x: (-S[x]["volUsdc"], -bal[x]["ADI"])):
         sum_rows.append(sum_row(w, name_of(w), S[w], bal[w]))
-    tables[SH_SUMMARY] = (["Кошелёк", "Имя", "Свопов", "Куплено ADI", "Потрачено USDC", "Потрачено ETH",
+    tables[SH_SUMMARY] = (["Кошелёк", "Имя", "Транзакций", "Свопов", "Куплено ADI", "Потрачено USDC", "Потрачено ETH",
                            "Ср. цена покупки, USDC", "Продано ADI", "Получено USDC", "Получено ETH", "Ср. цена продажи, USDC",
                            "Нетто ADI (свопы)", "Нетто USDC (свопы)", "Нетто ETH (свопы)", "Объём, USDC", "Объём, ADI",
                            "Комиссия в пулы, ADI", "Комиссия в пулы, USDC", "Комиссия в пулы, ETH/WETH",
                            "Пришло ADI извне", "Ушло ADI наружу", "Пришло USDC извне", "Ушло USDC наружу",
                            "Пришло ETH/WETH извне", "Ушло ETH/WETH наружу", "Внутри бандла: пришло ADI",
                            "Внутри бандла: ушло ADI", "Баланс ADI", "Баланс USDC", "Баланс ETH", "Баланс WETH"], sum_rows)
+
+    day_rows = []
+    for day in sorted(daily):
+        x = daily[day]
+        day_rows.append([day, x["swaps"], rnd(x["adiBought"], 2), rnd(x["usdcSpent"], 2), rnd(x["ethSpent"]),
+                         rnd(x["usdcSpent"] / x["adiBoughtU"], 8) if x["adiBoughtU"] else "", rnd(x["adiSold"], 2),
+                         rnd(x["usdcGot"], 2), rnd(x["ethGot"]), rnd(x["usdcGot"] / x["adiSoldU"], 8) if x["adiSoldU"] else "",
+                         rnd(x["netAdi"], 2), rnd(x["netUsdc"], 2), rnd(x["netEth"]), rnd(x["volUsdc"], 2), rnd(x["volAdi"], 2),
+                         rnd(x["feeAdi"]), rnd(x["feeUsdc"]), rnd(x["feeEth"], 8)])
+    tables[SH_DAILY] = (["День", "Свопов", "Куплено ADI", "Потрачено USDC", "Потрачено ETH", "Ср. цена покупки, USDC",
+                         "Продано ADI", "Получено USDC", "Получено ETH", "Ср. цена продажи, USDC", "Нетто ADI", "Нетто USDC",
+                         "Нетто ETH", "Объём, USDC", "Объём, ADI", "Комиссия в пулы, ADI", "Комиссия в пулы, USDC",
+                         "Комиссия в пулы, ETH/WETH"], day_rows)
 
     pool_rows = []
     for a, g in pool_agg.items():
@@ -752,6 +797,50 @@ def build_history(wallets: list[str], names: dict, labels: dict, moves: dict, re
     tables[SH_CPARTIES] = (["Адрес", "Имя / метка", "Тип", "Ушло туда ADI", "Ушло туда USDC", "Ушло туда ETH/WETH",
                             "Пришло оттуда ADI", "Пришло оттуда USDC", "Пришло оттуда ETH/WETH", "Переводов", "Первый",
                             "Последний", "С кошельков бандла"], cp_rows)
+
+    n_tx = len({it["hash"] for it in items})
+    avg = lambda a, b: rnd(a / b, 8) if b else ""  # noqa: E731
+    total = [
+        ["Обновлено", datetime.now(TZ).strftime("%Y-%m-%d %H:%M") + f" ({TZ.key})"],
+        ["Период", f"{FROM_DATE or 'вся история'} — {TO_DATE or 'сегодня'}"],
+        ["Кошельков", len(wallets)],
+        ["Транзакций", n_tx],
+        ["Свопов", T["swaps"]],
+        ["", ""],
+        ["СВОПЫ", ""],
+        ["Куплено ADI", rnd(T["adiBought"], 2)],
+        ["  потрачено на это USDC", rnd(T["usdcSpent"], 2)],
+        ["  потрачено на это ETH/WETH", rnd(T["ethSpent"])],
+        ["  средняя цена покупки, USDC за ADI", avg(T["usdcSpent"], T["adiBoughtU"])],
+        ["Продано ADI", rnd(T["adiSold"], 2)],
+        ["  получено за это USDC", rnd(T["usdcGot"], 2)],
+        ["  получено за это ETH/WETH", rnd(T["ethGot"])],
+        ["  средняя цена продажи, USDC за ADI", avg(T["usdcGot"], T["adiSoldU"])],
+        ["Нетто ADI (куплено − продано)", rnd(T["netAdi"], 2)],
+        ["Нетто USDC (получено − потрачено)", rnd(T["netUsdc"], 2)],
+        ["Нетто ETH/WETH", rnd(T["netEth"])],
+        ["", ""],
+        ["ОБЪЁМ ТОРГОВ", ""],
+        ["Объём, USDC", rnd(T["volUsdc"], 2)],
+        ["Объём, ADI", rnd(T["volAdi"], 2)],
+        ["", ""],
+        ["КОМИССИИ В ПУЛЫ (в том токене, в котором заплачены)", ""],
+        ["Комиссия, ADI", rnd(T["feeAdi"])],
+        ["Комиссия, USDC", rnd(T["feeUsdc"])],
+        ["Комиссия, ETH/WETH", rnd(T["feeEth"], 8)],
+        ["", ""],
+        ["ПЕРЕВОДЫ (без переводов между кошельками бандла)", ""],
+        ["Пришло ADI извне", rnd(T["inAdi"], 2)], ["Ушло ADI наружу", rnd(T["outAdi"], 2)],
+        ["Пришло USDC извне", rnd(T["inUsdc"], 2)], ["Ушло USDC наружу", rnd(T["outUsdc"], 2)],
+        ["Пришло ETH/WETH извне", rnd(T["inEth"])], ["Ушло ETH/WETH наружу", rnd(T["outEth"])],
+        ["", ""],
+        ["БАЛАНС СЕЙЧАС", ""],
+        ["ADI", rnd(TB["ADI"], 2)], ["USDC", rnd(TB["USDC"], 2)], ["ETH", rnd(TB["ETH"])], ["WETH", rnd(TB["WETH"])],
+        ["", ""],
+        ["Подробно", "«по кошелькам», «свопы по дням», «пулы», «контрагенты». Все свопы и переводы построчно — "
+                     "Excel: GitHub → Actions → запуск → внизу Artifacts"],
+    ]
+    tables = {SH_TOTAL: (["Показатель", "Значение"], total), **tables}
 
     failed = sum(1 for it in items if it["failed"])
     log(f"Свопов: {len(swap_rows)} · переводов: {len(tr_rows)}" + (f" · упавших tx пропущено: {failed}" if failed else ""))
@@ -821,27 +910,36 @@ class Sheets:
 
 
 # ─────────────────────────── вывод: Excel ───────────────────────────
+XL_MAX_ROWS = 1_000_000          # в листе Excel максимум 1 048 576 строк — больше делим на «свопы 2», «свопы 3»…
+
+
 def write_excel(path, tables: dict):
     from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Font, PatternFill
-    wb = Workbook()
-    wb.remove(wb.active)
+    wb = Workbook(write_only=True)            # пишется потоком — не держит весь файл в памяти
+    head_font, head_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="4285F4")
+    hl_font, hl_fill = Font(bold=True), PatternFill("solid", fgColor="FFF2CC")
+
+    def styled(ws, vals, font, fill):
+        out = []
+        for v in vals:
+            c = WriteOnlyCell(ws, value=v)
+            c.font, c.fill = font, fill
+            out.append(c)
+        return out
+
     for name, (header, rows, hl) in tables.items():
-        ws = wb.create_sheet(name[:31])
-        ws.append(header)
-        for r in rows:
-            ws.append(["" if v is None else v for v in r])
-        for c in ws[1]:
-            c.font = Font(bold=True, color="FFFFFF")
-            c.fill = PatternFill("solid", fgColor="4285F4")
-        if hl and ws.max_row > 1:
-            for c in ws[2]:
-                c.font = Font(bold=True)
-                c.fill = PatternFill("solid", fgColor="FFF2CC")
-        ws.freeze_panes = "A2"
+        for k, s in enumerate(range(0, max(len(rows), 1), XL_MAX_ROWS)):
+            ws = wb.create_sheet((name if k == 0 else f"{name} {k + 1}")[:31])
+            ws.freeze_panes = "A2"
+            ws.append(styled(ws, header, head_font, head_fill))
+            for j, r in enumerate(rows[s:s + XL_MAX_ROWS]):
+                r = ["" if v is None else v for v in r]
+                ws.append(styled(ws, r, hl_font, hl_fill) if hl and s == 0 and j == 0 else r)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     wb.save(path)
-    log(f"Excel: {path}")
+    log(f"Excel: {path} ({os.path.getsize(path) / 1e6:.1f} МБ)")
 
 
 # ─────────────────────────── запуск ───────────────────────────
@@ -879,12 +977,18 @@ def main(mode: str):
         moves = fetch_moves(wallets)
         lo, hi = period()
         hashes = sorted({h for w in wallets for h, ms in moves[w].items() if lo <= ms[0]["ts"] < hi})
-        receipts = fetch_receipts(hashes)
-        for name, (h, r) in build_history(wallets, names, labels, moves, receipts, bal).items():
+        per_wallet = sorted(((sum(1 for ms in moves[w].values() if lo <= ms[0]["ts"] < hi), w) for w in wallets), reverse=True)
+        log("Больше всего транзакций: " + ", ".join(f"{names.get(w) or short(w)} — {n}" for n, w in per_wallet[:5]))
+        receipts = fetch_receipts(hashes, wallets)
+        hist_tables = build_history(wallets, names, labels, moves, receipts, bal)
+        del receipts, moves
+        for name, (h, r) in hist_tables.items():
             tables[name] = (h, r, name == SH_SUMMARY)
 
     if sheets:
         for name, (h, r, hl) in tables.items():
+            if name in EXCEL_ONLY:
+                continue                       # построчные списки — только в Excel
             log(f"Пишу лист «{name}»: {len(r)} строк")
             sheets.write(name, h, r, hl)
     stamp = datetime.now(TZ).strftime("%Y-%m-%d_%H-%M")
