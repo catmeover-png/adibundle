@@ -11,9 +11,7 @@ on:
         description: "По дату включительно, напр. 2026-12-31 (пусто — до сегодня)"
         required: false
         default: ""
-  schedule:
-    - cron: "17 3 * * *"        # каждый день в 03:17 UTC. Выключить — удалить эти 2 строки
-
+ 
 concurrency:
   group: history
   cancel-in-progress: false
