@@ -2,9 +2,7 @@ name: 1) Балансы бандла
 
 on:
   workflow_dispatch:            # кнопка «Run workflow» во вкладке Actions
-  schedule:
-    - cron: "7 */3 * * *"       # каждые 3 часа (UTC). Каждый час: "7 * * * *". Выключить — удалить эти 2 строки
-
+  
 concurrency:
   group: balances
   cancel-in-progress: false
